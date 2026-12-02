@@ -10,7 +10,7 @@ const (
 )
 
 const (
-	TestnetRBT_Level_Offset int = 50000
+	TestnetRBT_Level_Offset int = 60000 // lab testnet: tokens carry the custom-network offset
 	LocalRBT_Level_Offset   int = 10000
 )
 
