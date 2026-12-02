@@ -40,7 +40,7 @@ const (
 // Update them by hand once the real Recovery NFTs are deployed.
 const (
 	RecoveryNFTID_Mainnet string = "QmbKP6dLYpD8LH9bjjztQGFMhpQULBZYZkCxVSwTqpAhPm"
-	RecoveryNFTID_Testnet string = "QmbKP6dLYpD8LH9bjjztQGFMhpQULBZYZkCxVSwTqpAhPm"
+	RecoveryNFTID_Testnet string = "QmX2CQLRS9FQHLYKSnhUmUZPBKrTnLMuDRxdGjugbVKHq5"
 )
 
 // Recovery session states. States only move forward, so a higher value is a
