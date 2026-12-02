@@ -94,6 +94,46 @@ func TestVerifyQuorumCommitments(t *testing.T) {
 			t.Errorf("%s: commitment must not match", name)
 		}
 	}
+
+	noDID := honestQ1
+	noDID.CommitterDID = ""
+	wrongType := honestQ1
+	wrongType.CommitterType = constants.RecoveryCommitterType_Fullnode
+	for _, tc := range []struct {
+		name string
+		sub  types.RecoveryCommitment
+		want string
+	}{
+		{"empty committer DID", noDID, "committer_did is empty"},
+		{"fullnode committer type", wrongType, "committer_type must be quorum"},
+	} {
+		report, err := verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{tc.sub})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chk := report.Checks[0]; chk.Match || len(chk.Mismatches) != 1 || chk.Mismatches[0] != tc.want {
+			t.Errorf("%s: got %+v, want mismatch %q", tc.name, chk, tc.want)
+		}
+	}
+
+	// A second commitment from the same quorum is flagged; the first stands.
+	report, err = verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{honestQ1, honestQ1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Checks) != 2 || !report.Checks[0].Match || report.Checks[1].Match ||
+		len(report.Checks[1].Mismatches) != 1 || report.Checks[1].Mismatches[0] != "duplicate commitment from this quorum" {
+		t.Fatalf("duplicate: got %+v", report.Checks)
+	}
+
+	// A quorum holding pledged tokens that does not commit is reported missing.
+	report, err = verifyQuorumCommitments(req, user, chains, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Checks) != 0 || len(report.MissingQuorums) != 1 || report.MissingQuorums[0] != "q1" {
+		t.Fatalf("no commitments: got checks %+v, missing %v, want q1 missing", report.Checks, report.MissingQuorums)
+	}
 }
 
 func TestSelectUnpledgedTokens(t *testing.T) {
