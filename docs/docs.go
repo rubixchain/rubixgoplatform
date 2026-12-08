@@ -1757,6 +1757,9 @@ const docTemplate = `{
                 "committer_type": {
                     "type": "string"
                 },
+                "quorum_did": {
+                    "type": "string"
+                },
                 "request_id": {
                     "type": "string"
                 },
@@ -1842,6 +1845,9 @@ const docTemplate = `{
             "type": "object",
             "properties": {
                 "committer_did": {
+                    "type": "string"
+                },
+                "delivered_by": {
                     "type": "string"
                 },
                 "match": {

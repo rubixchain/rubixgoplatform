@@ -66,7 +66,7 @@ func TestVerifyQuorumCommitments(t *testing.T) {
 	}
 	honestQ1 := quorumCommit("q1", map[string][]string{"T1": {"x1"}, "T3": {"a3", "c3"}})
 
-	report, err := verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{honestQ1})
+	report, _, err := verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{honestQ1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +75,22 @@ func TestVerifyQuorumCommitments(t *testing.T) {
 	}
 	if ex := report.Excluded; len(ex) != 2 || ex[0].TokenID != "T6" || ex[1].TokenID != "T8" {
 		t.Fatalf("excluded = %+v, want T6 and T8", ex)
+	}
+
+	// With q1 silent, the fullnode's commitment for it has q1's root.
+	report, missing, err := verifyQuorumCommitments(req, user, chains, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.MissingQuorums) != 1 || report.MissingQuorums[0] != "q1" {
+		t.Fatalf("missing quorums = %v, want q1", report.MissingQuorums)
+	}
+	stand, err := recoverycommit.BuildMissingQuorumCommitment(req, user, "fn", "q1", missing["q1"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stand.Commitment.Root != honestQ1.Root || stand.Commitment.TokenCount != honestQ1.TokenCount {
+		t.Fatalf("missing-quorum commitment %+v does not match q1's %+v", stand.Commitment, honestQ1)
 	}
 
 	missingToken := quorumCommit("q1", map[string][]string{"T1": {"x1"}})
@@ -86,7 +102,7 @@ func TestVerifyQuorumCommitments(t *testing.T) {
 		"missing token": missingToken, "extra token": extraToken, "altered root": altered,
 		"empty commitment from a quorum holding nothing": empty,
 	} {
-		report, err := verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{sub})
+		report, _, err := verifyQuorumCommitments(req, user, chains, []types.RecoveryCommitment{sub})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,5 +202,21 @@ func TestCollectRecoveryCommitments(t *testing.T) {
 	got := collectRecoveryCommitments(chain, "user")
 	if len(got) != 2 || got[0].CommitterDID != "q1" || got[1].CommitterDID != "q4" {
 		t.Fatalf("got %+v, want commitments from q1 and q4", got)
+	}
+
+	missing := func(sender, committerDID, quorumDID string) string {
+		return `{"type":"missing_quorum","body":[{"request_id":"r","committer_did":"` + committerDID +
+			`","committer_type":"fullnode","quorum_did":"` + quorumDID + `"}],"sender_did":"` + sender + `"}`
+	}
+	chain = append(chain,
+		tx("fn1", missing("fn1", "fn1", "q9")), // kept
+		tx("fn2", missing("fn2", "fn2", "q1")), // q1 published its own commitment
+		tx("fn2", missing("fn2", "fn1", "q9")), // commits in fn1's name
+		tx("fn1", missing("fn1", "fn1", "q9")), // fn1's second commitment for q9
+		tx("fn2", missing("fn2", "fn2", "q9")), // kept
+	)
+	got = collectMissingQuorumCommitments(chain, "user")
+	if len(got) != 2 || got[0].CommitterDID != "fn1" || got[1].CommitterDID != "fn2" || got[1].QuorumDID != "q9" {
+		t.Fatalf("got %+v, want q9 commitments from fn1 and fn2", got)
 	}
 }

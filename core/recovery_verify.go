@@ -10,8 +10,8 @@ import (
 )
 
 // verifyRecovery runs on the user's node when a session's sync window closes.
-// It checks every published quorum and unpledged commitment against the
-// chains its committer delivered and stores the result [R12].
+// It checks every published quorum, unpledged and missing-quorum commitment
+// against the chains delivered for it and stores the result [R12].
 func (c *Core) verifyRecovery(requestID string) {
 	session, err := c.w.GetRecoverySession(requestID)
 	if err != nil || session == nil || session.Role != constants.RecoveryRole_User {
@@ -54,7 +54,8 @@ func (c *Core) recoveryVerification(session *types.RecoverySession) (*types.Reco
 		UserDID:   session.UserDID,
 		Checks: verifyRecoveryDeliveries(session.RequestID, session.UserDID,
 			collectRecoveryCommitments(chain, session.UserDID),
-			collectUnpledgedCommitments(chain, session.UserDID), deliveries),
+			collectUnpledgedCommitments(chain, session.UserDID),
+			collectMissingQuorumCommitments(chain, session.UserDID), deliveries),
 	}
 	if err := c.w.SaveRecoveryVerification(v); err != nil {
 		return nil, err
@@ -63,28 +64,60 @@ func (c *Core) recoveryVerification(session *types.RecoverySession) (*types.Reco
 }
 
 // verifyRecoveryDeliveries rebuilds each published commitment, quorum
-// commitments as quorum ones and unpledged commitments as fullnode ones, from
-// the chains its committer delivered and compares the two. A committer that
-// published tokens but delivered nothing fails; a commitment with no tokens
-// needs no delivery. The rebuilt commitment takes the request ID and user DID
-// from the session and its committer type from the message type, so a
-// commitment naming another request or the wrong committer type fails.
-// Checks are sorted by committer DID.
-func verifyRecoveryDeliveries(requestID, userDID string, quorum, unpledged []types.RecoveryCommitment, deliveries map[string]map[string][]types.TransactionWithRole) []types.RecoveryDeliveryCheck {
-	checks := make([]types.RecoveryDeliveryCheck, 0, len(quorum)+len(unpledged))
-	for i, pub := range append(append([]types.RecoveryCommitment(nil), quorum...), unpledged...) {
-		build := recoverycommit.BuildQuorumCommitment
-		if i >= len(quorum) {
-			build = recoverycommit.BuildUnpledgedCommitment
+// commitments as quorum ones, unpledged and missing-quorum commitments as
+// fullnode ones, from the chains delivered for it and compares the two. A
+// fullnode's commitment is checked against the set it delivered for it, or,
+// if it delivered none, against the set of another fullnode that published
+// the same root for the same tokens: matching fullnodes leave the delivery to
+// the first of them. A commitment with tokens and no delivery fails; one with
+// no tokens needs no delivery. The rebuilt commitment takes the request ID
+// and user DID from the session and its committer type from the message
+// type, so a commitment naming another request or the wrong committer type
+// fails. Checks are sorted by committer DID.
+func verifyRecoveryDeliveries(requestID, userDID string, quorum, unpledged, missing []types.RecoveryCommitment, deliveries map[string]*types.RecoveryDelivery) []types.RecoveryDeliveryCheck {
+	type entry struct {
+		pub   types.RecoveryCommitment
+		build func(requestID, userDID, committerDID string, tokens []types.RecoveryTokenCommitment) (*types.RecoveryCommitmentTree, error)
+		group []types.RecoveryCommitment // fullnode commitments for the same tokens
+	}
+	entries := make([]entry, 0, len(quorum)+len(unpledged)+len(missing))
+	for _, pub := range quorum {
+		entries = append(entries, entry{pub: pub, build: recoverycommit.BuildQuorumCommitment})
+	}
+	for _, pub := range unpledged {
+		entries = append(entries, entry{pub: pub, build: recoverycommit.BuildUnpledgedCommitment, group: unpledged})
+	}
+	for _, pub := range missing {
+		quorumDID := pub.QuorumDID
+		build := func(requestID, userDID, committerDID string, tokens []types.RecoveryTokenCommitment) (*types.RecoveryCommitmentTree, error) {
+			return recoverycommit.BuildMissingQuorumCommitment(requestID, userDID, committerDID, quorumDID, tokens)
 		}
+		entries = append(entries, entry{pub: pub, build: build, group: missing})
+	}
+
+	checks := make([]types.RecoveryDeliveryCheck, 0, len(entries))
+	for _, e := range entries {
+		pub := e.pub
 		chk := types.RecoveryDeliveryCheck{CommitterDID: pub.CommitterDID, Published: pub}
-		chains, ok := deliveries[pub.CommitterDID]
+		chains, ok := deliveredSet(deliveries[pub.CommitterDID], pub.QuorumDID)
+		for _, other := range e.group {
+			if ok || pub.TokenCount == 0 {
+				break
+			}
+			if other.CommitterDID == pub.CommitterDID || other.QuorumDID != pub.QuorumDID ||
+				other.Root != pub.Root || other.TokenCount != pub.TokenCount {
+				continue
+			}
+			if chains, ok = deliveredSet(deliveries[other.CommitterDID], other.QuorumDID); ok {
+				chk.DeliveredBy = other.CommitterDID
+			}
+		}
 		if !ok && pub.TokenCount != 0 {
 			chk.Mismatches = []string{"no chains delivered"}
 			checks = append(checks, chk)
 			continue
 		}
-		recomputed, err := recomputeRecoveryCommitment(build, requestID, userDID, pub.CommitterDID, chains)
+		recomputed, err := recomputeRecoveryCommitment(e.build, requestID, userDID, pub.CommitterDID, chains)
 		if err != nil {
 			chk.Mismatches = []string{err.Error()}
 			checks = append(checks, chk)
@@ -97,6 +130,45 @@ func verifyRecoveryDeliveries(requestID, userDID string, quorum, unpledged []typ
 	}
 	sort.SliceStable(checks, func(i, j int) bool { return checks[i].CommitterDID < checks[j].CommitterDID })
 	return checks
+}
+
+// deliveredSet returns the chains a committer delivered for one of its
+// commitments: the one for missing quorum quorumDID, or its own commitment
+// when quorumDID is "". ok is false when it delivered nothing for it.
+func deliveredSet(d *types.RecoveryDelivery, quorumDID string) (map[string][]types.TransactionWithRole, bool) {
+	if d == nil {
+		return nil, false
+	}
+	set := make(map[string][]types.TransactionWithRole)
+	if quorumDID != "" {
+		tokenIDs, ok := d.MissingQuorums[quorumDID]
+		if !ok {
+			return nil, false
+		}
+		for _, tokenID := range tokenIDs {
+			if chain, ok := d.Chains[tokenID]; ok {
+				set[tokenID] = chain
+			}
+		}
+		return set, true
+	}
+	if len(d.MissingQuorums) == 0 {
+		return d.Chains, true
+	}
+	forMissing := make(map[string]bool)
+	for _, tokenIDs := range d.MissingQuorums {
+		for _, tokenID := range tokenIDs {
+			forMissing[tokenID] = true
+		}
+	}
+	for tokenID, chain := range d.Chains {
+		if !forMissing[tokenID] {
+			set[tokenID] = chain
+		}
+	}
+	// A fullnode that delivered only for missing quorums left its own set to
+	// another fullnode.
+	return set, len(set) > 0
 }
 
 // recomputeRecoveryCommitment hashes the delivered chains the way the

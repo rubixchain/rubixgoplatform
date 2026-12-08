@@ -255,19 +255,26 @@ func (w *Wallet) GetFullNodeTransactionChains(tokenIDs []string) (map[string][]t
 // SaveRecoveryCommitmentTree stores the commitment tree a committer on this
 // node, a quorum or the fullnode, published for a recovery request. The tree
 // is needed later to deliver the committed chains and to answer challenges.
+// A fullnode's tree for a missing quorum is stored under that quorum's DID,
+// so it does not clash with the fullnode's unpledged tree. A fullnode node
+// holds no quorum trees of its own, so the key is unique.
 func (w *Wallet) SaveRecoveryCommitmentTree(tree *types.RecoveryCommitmentTree) error {
 	data, err := json.Marshal(tree)
 	if err != nil {
 		return fmt.Errorf("SaveRecoveryCommitmentTree: %w", err)
 	}
+	key := tree.Commitment.CommitterDID
+	if tree.Commitment.QuorumDID != "" {
+		key = tree.Commitment.QuorumDID
+	}
 	_, err = w.db.Pool().Exec(w.Ctx,
 		`INSERT INTO recovery_commitment_trees (request_id, committer_did, tree)
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (request_id, committer_did) DO NOTHING`,
-		tree.Commitment.RequestID, tree.Commitment.CommitterDID, data,
+		tree.Commitment.RequestID, key, data,
 	)
 	if err != nil {
-		return fmt.Errorf("SaveRecoveryCommitmentTree: request %s, committer %s: %w", tree.Commitment.RequestID, tree.Commitment.CommitterDID, err)
+		return fmt.Errorf("SaveRecoveryCommitmentTree: request %s, key %s: %w", tree.Commitment.RequestID, key, err)
 	}
 	return nil
 }
@@ -301,14 +308,14 @@ func (w *Wallet) GetRecoveryCommitmentTrees(requestID string) ([]*types.Recovery
 	return trees, nil
 }
 
-// SaveRecoveryDelivery stores the chains one committer, a quorum or a
-// fullnode, delivered to the user for a recovery request. Each committer's
-// chains are kept apart and are not merged into the wallet, so the user can
-// check them against that committer's commitment. The first delivery from a
-// committer is kept. It returns false if a delivery from that committer was
-// already stored.
-func (w *Wallet) SaveRecoveryDelivery(requestID, committerDID string, chains map[string][]types.TransactionWithRole) (bool, error) {
-	data, err := json.Marshal(chains)
+// SaveRecoveryDelivery stores what one committer, a quorum or a fullnode,
+// delivered to the user for a recovery request. Each committer's chains are
+// kept apart and are not merged into the wallet, so the user can check them
+// against that committer's commitments. The first delivery from a committer
+// is kept. It returns false if a delivery from that committer was already
+// stored.
+func (w *Wallet) SaveRecoveryDelivery(requestID, committerDID string, delivery *types.RecoveryDelivery) (bool, error) {
+	data, err := json.Marshal(delivery)
 	if err != nil {
 		return false, fmt.Errorf("SaveRecoveryDelivery: %w", err)
 	}
@@ -325,10 +332,11 @@ func (w *Wallet) SaveRecoveryDelivery(requestID, committerDID string, chains map
 }
 
 // GetRecoveryDeliveries lists the chain deliveries stored for a recovery
-// request, one per committer, sorted by committer DID.
+// request, one per committer, sorted by committer DID. Rows stored before
+// deliveries carried missing-quorum sets hold the chains map itself.
 func (w *Wallet) GetRecoveryDeliveries(requestID string) ([]types.RecoveryDeliverySummary, error) {
 	rows, err := w.db.Pool().Query(w.Ctx,
-		`SELECT committer_did, (SELECT count(*) FROM jsonb_object_keys(chains))
+		`SELECT committer_did, (SELECT count(*) FROM jsonb_object_keys(COALESCE(chains->'chains', chains)))
 		 FROM recovery_deliveries WHERE request_id = $1 ORDER BY committer_did`,
 		requestID,
 	)
@@ -347,9 +355,9 @@ func (w *Wallet) GetRecoveryDeliveries(requestID string) ([]types.RecoveryDelive
 	return deliveries, rows.Err()
 }
 
-// GetRecoveryDeliveryChains returns the chains stored for a recovery request,
-// by committer DID and then token ID.
-func (w *Wallet) GetRecoveryDeliveryChains(requestID string) (map[string]map[string][]types.TransactionWithRole, error) {
+// GetRecoveryDeliveryChains returns the deliveries stored for a recovery
+// request, by committer DID.
+func (w *Wallet) GetRecoveryDeliveryChains(requestID string) (map[string]*types.RecoveryDelivery, error) {
 	rows, err := w.db.Pool().Query(w.Ctx,
 		`SELECT committer_did, chains FROM recovery_deliveries WHERE request_id = $1`, requestID,
 	)
@@ -357,20 +365,27 @@ func (w *Wallet) GetRecoveryDeliveryChains(requestID string) (map[string]map[str
 		return nil, fmt.Errorf("GetRecoveryDeliveryChains: request %s: %w", requestID, err)
 	}
 	defer rows.Close()
-	deliveries := make(map[string]map[string][]types.TransactionWithRole)
+	deliveries := make(map[string]*types.RecoveryDelivery)
 	for rows.Next() {
 		var (
 			committerDID string
 			data         []byte
-			chains       map[string][]types.TransactionWithRole
+			delivery     types.RecoveryDelivery
 		)
 		if err := rows.Scan(&committerDID, &data); err != nil {
 			return nil, fmt.Errorf("GetRecoveryDeliveryChains: scan: %w", err)
 		}
-		if err := json.Unmarshal(data, &chains); err != nil {
+		if err := json.Unmarshal(data, &delivery); err != nil {
 			return nil, fmt.Errorf("GetRecoveryDeliveryChains: committer %s: %w", committerDID, err)
 		}
-		deliveries[committerDID] = chains
+		// A row stored before deliveries carried missing-quorum sets is the
+		// chains map itself.
+		if delivery.Chains == nil {
+			if err := json.Unmarshal(data, &delivery.Chains); err != nil {
+				return nil, fmt.Errorf("GetRecoveryDeliveryChains: committer %s: %w", committerDID, err)
+			}
+		}
+		deliveries[committerDID] = &delivery
 	}
 	return deliveries, rows.Err()
 }

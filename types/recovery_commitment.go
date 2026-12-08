@@ -15,12 +15,15 @@ type RecoveryChainEntry struct {
 
 // RecoveryCommitment is the token-chain root a quorum or fullnode publishes
 // for one recovery request. CommitterType (constants.RecoveryCommitterType_*)
-// tells the receiver which token set it covers.
+// tells the receiver which token set it covers. QuorumDID is set only on a
+// fullnode's commitment for a quorum that published none: it covers the
+// tokens that quorum should have committed.
 type RecoveryCommitment struct {
 	RequestID     string `json:"request_id"`
 	UserDID       string `json:"user_did"`
 	CommitterDID  string `json:"committer_did"`
 	CommitterType string `json:"committer_type"`
+	QuorumDID     string `json:"quorum_did,omitempty"`
 	TokenCount    int    `json:"token_count"`
 	Root          string `json:"root"` // hex SHA3-256
 }
@@ -80,11 +83,14 @@ type RecoveryCommitmentReport struct {
 // RecoveryDeliveryCheck is the user's verdict on one committer, a quorum or a
 // fullnode: the commitment it published, and the one the user rebuilt from
 // the chains it delivered. Recomputed is nil when nothing was delivered or
-// the chains could not be hashed.
+// the chains could not be hashed. DeliveredBy names another fullnode whose
+// delivery was used: fullnodes that published the same root leave the
+// delivery to the first of them.
 type RecoveryDeliveryCheck struct {
 	CommitterDID string              `json:"committer_did"`
 	Published    RecoveryCommitment  `json:"published"`
 	Recomputed   *RecoveryCommitment `json:"recomputed,omitempty"`
+	DeliveredBy  string              `json:"delivered_by,omitempty"`
 	Match        bool                `json:"match"`
 	Mismatches   []string            `json:"mismatches,omitempty"`
 }
@@ -114,13 +120,26 @@ type RecoveryCompletionNotice struct {
 // a transfer. The user then pulls the chains from the committer: from a
 // quorum with sync_transaction_chain, from a fullnode with
 // recovery_fullnode_chains. CommitterType is "quorum" or "fullnode".
-// Signature is the committer DID's signature over the notice with an empty
-// Signature field.
+// Tokens is the committer's own commitment; a fullnode leaves it empty when
+// another fullnode delivers that set. MissingQuorumTokens, from a fullnode
+// only, holds its commitment for each quorum that published none, by quorum
+// DID. Signature is the committer DID's signature over the notice with an
+// empty Signature field.
 type RecoveryChainsNotice struct {
-	RequestID       string                    `json:"request_id"`
-	CommitterDID    string                    `json:"committer_did"`
-	CommitterType   string                    `json:"committer_type"`
-	CommitterPeerID string                    `json:"committer_peer_id"`
-	Tokens          []RecoveryTokenCommitment `json:"tokens"`
-	Signature       string                    `json:"signature"`
+	RequestID           string                               `json:"request_id"`
+	CommitterDID        string                               `json:"committer_did"`
+	CommitterType       string                               `json:"committer_type"`
+	CommitterPeerID     string                               `json:"committer_peer_id"`
+	Tokens              []RecoveryTokenCommitment            `json:"tokens"`
+	MissingQuorumTokens map[string][]RecoveryTokenCommitment `json:"missing_quorum_tokens,omitempty"`
+	Signature           string                               `json:"signature"`
+}
+
+// RecoveryDelivery is what one committer delivered to the user. Chains holds
+// every delivered token's chain. MissingQuorums lists, by quorum DID, the
+// tokens of a fullnode's commitments for missing quorums; the other chains
+// belong to the committer's own commitment.
+type RecoveryDelivery struct {
+	Chains         map[string][]TransactionWithRole `json:"chains"`
+	MissingQuorums map[string][]string              `json:"missing_quorums,omitempty"`
 }
