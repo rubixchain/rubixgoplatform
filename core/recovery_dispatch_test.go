@@ -25,7 +25,8 @@ func TestCheckRecoveryRequestTiming(t *testing.T) {
 	}{
 		{"first request", []types.RecoveryTx{tx("d", "deployer", deploy, now-3*day), tx("r", "alice", execute, now)}, ""},
 		{"older than 2 minutes", []types.RecoveryTx{tx("r", "alice", execute, now-121)}, "older than"},
-		{"same DID within 48 hours", []types.RecoveryTx{tx("p", "alice", execute, now-47*60*60), tx("r", "alice", execute, now)}, "48 hours"},
+		// Lab testnet: the cooldown is off, so a repeat request is accepted.
+		{"same DID within 48 hours", []types.RecoveryTx{tx("p", "alice", execute, now-47*60*60), tx("r", "alice", execute, now)}, ""},
 		{"same DID within 48 hours after a mismatch", []types.RecoveryTx{tx("m", "alice", execute, now-60*60), tx("r", "alice", execute, now)}, ""},
 		{"same DID after 48 hours", []types.RecoveryTx{tx("p", "alice", execute, now-2*day), tx("r", "alice", execute, now)}, ""},
 		{"other DID within 48 hours", []types.RecoveryTx{tx("p", "bob", execute, now-60), tx("r", "alice", execute, now)}, ""},

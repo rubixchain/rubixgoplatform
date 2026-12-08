@@ -64,7 +64,8 @@ const (
 	// How old a request transaction may be, in seconds, when it reaches a node (Q6).
 	RecoveryRequest_MaxAgeSeconds = 2 * 60
 	// Minimum time, in seconds, between two requests from the same DID (Q10).
-	RecoveryRequest_CooldownSeconds = 48 * 60 * 60
+	// Lab testnet: 0 turns the 48-hour cooldown off so tests can be rerun.
+	RecoveryRequest_CooldownSeconds = 0
 )
 
 // Recovery windows (Q6), in seconds, counted from the request transaction
