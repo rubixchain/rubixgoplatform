@@ -12,16 +12,15 @@ import (
 	"github.com/rubixchain/rubixgoplatform/wrapper/ensweb"
 )
 
-// deliverRecoveryChains runs on a quorum or a fullnode when a session's
-// commit window closes. Each committer on this node that published a
-// commitment with tokens sends the user a signed RecoveryChainsNotice on its
-// own endpoint, the way a sender notifies a receiver with send_tokens. The
-// user then pulls the chains from this node: a quorum's with
-// sync_transaction_chain, the fullnode's with recovery_fullnode_chains.
+// deliverRecoveryChains runs on a quorum when a session's commit window
+// closes. Each quorum DID on this node that published a commitment sends the
+// user a signed RecoveryChainsNotice on its own endpoint, the way a sender
+// notifies a receiver with send_tokens. The user then pulls the chains from
+// this node with sync_transaction_chain. Fullnodes deliver with
+// deliverFullnodeChains.
 func (c *Core) deliverRecoveryChains(requestID string) {
 	session, err := c.w.GetRecoverySession(requestID)
-	if err != nil || session == nil ||
-		(session.Role != constants.RecoveryRole_Quorum && session.Role != constants.RecoveryRole_Fullnode) {
+	if err != nil || session == nil || session.Role != constants.RecoveryRole_Quorum {
 		if err != nil {
 			c.log.Error("Recovery delivery: failed to read session", "request_txn_id", requestID, "err", err)
 		}
@@ -34,10 +33,22 @@ func (c *Core) deliverRecoveryChains(requestID string) {
 	}
 	for _, tree := range trees {
 		committerDID := tree.Commitment.CommitterDID
-		if len(tree.Tokens) == 0 {
-			continue // an empty unpledged commitment needs no delivery
+		if len(tree.Tokens) == 0 || tree.Commitment.CommitterType != constants.RecoveryCommitterType_Quorum {
+			continue
 		}
-		if err := c.sendRecoveryChainsNotice(session.UserDID, tree); err != nil {
+		dc := c.pqc[committerDID]
+		if dc == nil {
+			c.log.Error("Recovery delivery failed: quorum is not set up on this node", "request_txn_id", requestID, "committer_did", committerDID)
+			continue
+		}
+		notice := &types.RecoveryChainsNotice{
+			RequestID:       requestID,
+			CommitterDID:    committerDID,
+			CommitterType:   constants.RecoveryCommitterType_Quorum,
+			CommitterPeerID: c.peerID,
+			Tokens:          tree.Tokens,
+		}
+		if err := c.sendRecoveryChainsNotice(session.UserDID, dc, notice); err != nil {
 			c.log.Error("Recovery delivery failed", "request_txn_id", requestID, "committer_did", committerDID, "err", err)
 			continue
 		}
@@ -45,29 +56,117 @@ func (c *Core) deliverRecoveryChains(requestID string) {
 	}
 }
 
-// sendRecoveryChainsNotice signs a notice for tree's committed tokens with the
-// committer's DID, a quorum DID or the registered fullnode recovery DID, and
-// sends it to userDID's node.
-func (c *Core) sendRecoveryChainsNotice(userDID string, tree *types.RecoveryCommitmentTree) error {
-	committerDID := tree.Commitment.CommitterDID
-	var dc types.DIDCrypto
-	if tree.Commitment.CommitterType == constants.RecoveryCommitterType_Fullnode {
-		c.fullnodeDCMu.RLock()
-		dc = c.fullnodeDC
-		c.fullnodeDCMu.RUnlock()
-		if dc == nil || dc.GetDID() != committerDID {
-			return fmt.Errorf("fullnode recovery DID %s is not registered on this node", committerDID)
+// deliverFullnodeChains runs on a fullnode when it has compared the
+// fullnodes' commitments: at commit close, or when the missing-quorum
+// extension ends. For the unpledged tokens and for each missing quorum, it
+// delivers this fullnode's set only if fullnodeDelivers says so. Everything
+// it delivers goes in one notice, signed by the registered fullnode recovery
+// DID; the user pulls the chains with recovery_fullnode_chains.
+func (c *Core) deliverFullnodeChains(requestID string) {
+	session, err := c.w.GetRecoverySession(requestID)
+	if err != nil || session == nil || session.Role != constants.RecoveryRole_Fullnode {
+		if err != nil {
+			c.log.Error("Recovery delivery: failed to read session", "request_txn_id", requestID, "err", err)
 		}
-	} else if dc = c.pqc[committerDID]; dc == nil {
-		return fmt.Errorf("quorum %s is not set up on this node", committerDID)
+		return
 	}
+	c.fullnodeDCMu.RLock()
+	dc := c.fullnodeDC
+	c.fullnodeDCMu.RUnlock()
+	if dc == nil {
+		c.log.Error("Recovery delivery skipped: no fullnode recovery DID is registered", "request_txn_id", requestID)
+		return
+	}
+	fullnodeDID := dc.GetDID()
+	chain, err := c.recoveryChain(session.EphemeralNFTID)
+	if err != nil {
+		c.log.Error("Recovery delivery: failed to read the ephemeral NFT chain", "request_txn_id", requestID, "err", err)
+		return
+	}
+	trees, err := c.w.GetRecoveryCommitmentTrees(requestID)
+	if err != nil {
+		c.log.Error("Recovery delivery: failed to read commitments", "request_txn_id", requestID, "err", err)
+		return
+	}
+	unpledged := collectUnpledgedCommitments(chain, session.UserDID)
+	missing := collectMissingQuorumCommitments(chain, session.UserDID)
+
 	notice := &types.RecoveryChainsNotice{
-		RequestID:       tree.Commitment.RequestID,
-		CommitterDID:    committerDID,
-		CommitterType:   tree.Commitment.CommitterType,
+		RequestID:       requestID,
+		CommitterDID:    fullnodeDID,
+		CommitterType:   constants.RecoveryCommitterType_Fullnode,
 		CommitterPeerID: c.peerID,
-		Tokens:          tree.Tokens,
 	}
+	count := 0
+	for _, tree := range trees {
+		quorumDID := tree.Commitment.QuorumDID
+		if tree.Commitment.CommitterDID != fullnodeDID || len(tree.Tokens) == 0 {
+			continue // an empty commitment needs no delivery
+		}
+		group := unpledged
+		if quorumDID != "" {
+			group = nil
+			for _, cm := range missing {
+				if cm.QuorumDID == quorumDID {
+					group = append(group, cm)
+				}
+			}
+		}
+		deliver, agreed := fullnodeDelivers(group, fullnodeDID)
+		if !agreed {
+			c.log.Info("Fullnode commitments differ; every fullnode delivers its own set", "request_txn_id", requestID, "quorum_did", quorumDID)
+		}
+		if !deliver {
+			continue
+		}
+		if quorumDID == "" {
+			notice.Tokens = tree.Tokens
+		} else {
+			if notice.MissingQuorumTokens == nil {
+				notice.MissingQuorumTokens = make(map[string][]types.RecoveryTokenCommitment)
+			}
+			notice.MissingQuorumTokens[quorumDID] = tree.Tokens
+		}
+		count += len(tree.Tokens)
+	}
+	if count == 0 {
+		c.log.Info("Recovery delivery: nothing for this fullnode to deliver", "request_txn_id", requestID)
+		return
+	}
+	if err := c.sendRecoveryChainsNotice(session.UserDID, dc, notice); err != nil {
+		c.log.Error("Recovery delivery failed", "request_txn_id", requestID, "committer_did", fullnodeDID, "err", err)
+		return
+	}
+	c.log.Info("Recovery chains delivered", "request_txn_id", requestID, "committer_did", fullnodeDID,
+		"token_count", count, "missing_quorums", len(notice.MissingQuorumTokens))
+}
+
+// fullnodeDelivers decides whether fullnodeDID delivers its set of one group:
+// the fullnodes' unpledged commitments, or their commitments for one missing
+// quorum, in chain order. If every commitment in the group has the same root
+// and token count, only the first publisher delivers. Otherwise every
+// fullnode delivers its own set. A fullnode whose commitment is not in the
+// group does not deliver. agreed reports whether the commitments matched.
+func fullnodeDelivers(group []types.RecoveryCommitment, fullnodeDID string) (deliver, agreed bool) {
+	agreed = true
+	published := false
+	for _, cm := range group {
+		if cm.Root != group[0].Root || cm.TokenCount != group[0].TokenCount {
+			agreed = false
+		}
+		if cm.CommitterDID == fullnodeDID {
+			published = true
+		}
+	}
+	if !published {
+		return false, agreed
+	}
+	return !agreed || group[0].CommitterDID == fullnodeDID, agreed
+}
+
+// sendRecoveryChainsNotice signs notice with dc, the committer's DID, a quorum
+// DID or the registered fullnode recovery DID, and sends it to userDID's node.
+func (c *Core) sendRecoveryChainsNotice(userDID string, dc types.DIDCrypto, notice *types.RecoveryChainsNotice) error {
 	if err := util.SignRecoveryChainsNotice(dc, notice); err != nil {
 		return err
 	}
@@ -109,8 +208,9 @@ func (c *Core) RecoverySendTokens(request *ensweb.Request) *ensweb.Result {
 // committer and stores them apart from the wallet. The notice is accepted
 // only for this node's own recovery, inside the sync window, if it is signed
 // by the committer DID and that DID published a commitment of the notice's
-// committer type for the same number of tokens: a quorum commitment for a
-// quorum, an unpledged commitment for a fullnode.
+// committer type for the same number of tokens, for each set it lists: a
+// quorum commitment for a quorum; for a fullnode, an unpledged commitment
+// for its own tokens and a missing-quorum commitment for each missing quorum.
 func (c *Core) receiveRecoveryChains(notice *types.RecoveryChainsNotice) error {
 	session, err := c.w.GetRecoverySession(notice.RequestID)
 	if err != nil {
@@ -126,12 +226,15 @@ func (c *Core) receiveRecoveryChains(notice *types.RecoveryChainsNotice) error {
 	// the end of the commit window, without the grace period for clock drift.
 	now := time.Now().Unix()
 	if now < session.RequestEpoch+constants.RecoveryWindow_CommitSeconds ||
-		now > recoveryDeadline(session.RequestEpoch, constants.RecoveryState_SyncClosed) {
+		now > c.recoverySyncClosesAt(session) {
 		return fmt.Errorf("notice arrived outside the sync window")
 	}
 	var chainsAPI string
 	switch notice.CommitterType {
 	case constants.RecoveryCommitterType_Quorum:
+		if len(notice.MissingQuorumTokens) > 0 {
+			return fmt.Errorf("a quorum cannot deliver for missing quorums")
+		}
 		chainsAPI = APISyncTransactionChain
 	case constants.RecoveryCommitterType_Fullnode:
 		chainsAPI = APIRecoveryFullnodeChains
@@ -150,31 +253,57 @@ func (c *Core) receiveRecoveryChains(notice *types.RecoveryChainsNotice) error {
 		return err
 	}
 
-	tokenIDs := make([]string, len(notice.Tokens))
-	for i, t := range notice.Tokens {
-		tokenIDs[i] = t.TokenID
+	delivery := &types.RecoveryDelivery{}
+	tokenIDs := make([]string, 0, len(notice.Tokens))
+	for _, t := range notice.Tokens {
+		tokenIDs = append(tokenIDs, t.TokenID)
 	}
-	chains, err := c.fetchTransactionChains(committerAddr, chainsAPI, tokenIDs)
-	if err != nil {
+	committed := len(notice.Tokens)
+	for quorumDID, tokens := range notice.MissingQuorumTokens {
+		if delivery.MissingQuorums == nil {
+			delivery.MissingQuorums = make(map[string][]string)
+		}
+		for _, t := range tokens {
+			tokenIDs = append(tokenIDs, t.TokenID)
+			delivery.MissingQuorums[quorumDID] = append(delivery.MissingQuorums[quorumDID], t.TokenID)
+		}
+		committed += len(tokens)
+	}
+	if delivery.Chains, err = c.fetchTransactionChains(committerAddr, chainsAPI, tokenIDs); err != nil {
 		return err
 	}
-	saved, err := c.w.SaveRecoveryDelivery(notice.RequestID, notice.CommitterDID, chains)
+	saved, err := c.w.SaveRecoveryDelivery(notice.RequestID, notice.CommitterDID, delivery)
 	if err != nil {
 		return err
 	}
 	if saved {
 		c.log.Info("Recovery chains stored", "request_txn_id", notice.RequestID, "committer_did", notice.CommitterDID,
-			"committer_type", notice.CommitterType, "token_count", len(chains), "committed_count", len(notice.Tokens))
+			"committer_type", notice.CommitterType, "token_count", len(delivery.Chains), "committed_count", committed,
+			"missing_quorums", len(notice.MissingQuorumTokens))
 	}
 	return nil
 }
 
-// checkRecoveryNoticeCommitment checks that notice.CommitterDID published a
-// commitment of the notice's committer type for this request, covering as
-// many tokens as the notice lists. If the commitment is not on the local
-// ephemeral NFT chain, for example because its pubsub event was missed, the
-// chain is synced from the committer once.
+// checkRecoveryNoticeCommitment checks that, for each set the notice lists,
+// notice.CommitterDID published a commitment for this request covering as
+// many tokens: for its own tokens, a commitment of the notice's committer
+// type; for each missing quorum, a missing-quorum commitment. If a commitment
+// is not on the local ephemeral NFT chain, for example because its pubsub
+// event was missed, the chain is synced from the committer once.
 func (c *Core) checkRecoveryNoticeCommitment(session *types.RecoverySession, notice *types.RecoveryChainsNotice, committerAddr string) error {
+	want := make(map[string]int, len(notice.MissingQuorumTokens)+1) // by quorum DID, "" for the committer's own set
+	if len(notice.Tokens) > 0 {
+		want[""] = len(notice.Tokens)
+	}
+	for quorumDID, tokens := range notice.MissingQuorumTokens {
+		if quorumDID == "" || len(tokens) == 0 {
+			return fmt.Errorf("notice lists an empty missing-quorum set")
+		}
+		want[quorumDID] = len(tokens)
+	}
+	if len(want) == 0 {
+		return fmt.Errorf("notice lists no tokens")
+	}
 	collect := collectRecoveryCommitments
 	if notice.CommitterType == constants.RecoveryCommitterType_Fullnode {
 		collect = collectUnpledgedCommitments
@@ -184,17 +313,39 @@ func (c *Core) checkRecoveryNoticeCommitment(session *types.RecoverySession, not
 		if err != nil {
 			return fmt.Errorf("failed to read the ephemeral NFT chain: %w", err)
 		}
+		published := make(map[string]int)
+		record := func(key string, cm types.RecoveryCommitment) {
+			if _, seen := published[key]; !seen && cm.CommitterDID == notice.CommitterDID && cm.RequestID == notice.RequestID {
+				published[key] = cm.TokenCount
+			}
+		}
 		for _, cm := range collect(chain, session.UserDID) {
-			if cm.CommitterDID != notice.CommitterDID || cm.CommitterType != notice.CommitterType || cm.RequestID != notice.RequestID {
+			if cm.CommitterType == notice.CommitterType {
+				record("", cm)
+			}
+		}
+		for _, cm := range collectMissingQuorumCommitments(chain, session.UserDID) {
+			record(cm.QuorumDID, cm)
+		}
+		notFound, found := "", true
+		for key, n := range want {
+			got, ok := published[key]
+			if !ok {
+				notFound, found = key, false
 				continue
 			}
-			if cm.TokenCount != len(notice.Tokens) {
-				return fmt.Errorf("notice lists %d tokens, the commitment %d", len(notice.Tokens), cm.TokenCount)
+			if got != n {
+				return fmt.Errorf("notice lists %d tokens, the commitment %d (missing quorum %q)", n, got, key)
 			}
+		}
+		if found {
 			return nil
 		}
 		if synced {
-			return fmt.Errorf("%s %s published no commitment for this request", notice.CommitterType, notice.CommitterDID)
+			if notFound == "" {
+				return fmt.Errorf("%s %s published no commitment for this request", notice.CommitterType, notice.CommitterDID)
+			}
+			return fmt.Errorf("%s %s published no commitment for missing quorum %s", notice.CommitterType, notice.CommitterDID, notFound)
 		}
 		if err := c.SyncTransactionChainsFromPeer(committerAddr, []string{session.EphemeralNFTID}, nil, nil, false, false); err != nil {
 			return fmt.Errorf("%s %s commitment not found and the ephemeral NFT sync failed: %w", notice.CommitterType, notice.CommitterDID, err)

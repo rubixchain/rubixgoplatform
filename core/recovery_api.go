@@ -132,7 +132,7 @@ func (c *Core) publishRecoveryOutcome(reqID, requestID string) *models.BasicResp
 		return resp
 	default:
 		resp.Message = fmt.Sprintf("the sync window closes at %d; publish the outcome after that",
-			recoveryDeadline(session.RequestEpoch, constants.RecoveryState_SyncClosed))
+			c.recoverySyncClosesAt(session))
 		return resp
 	}
 	chain, err := c.recoveryChain(session.EphemeralNFTID)
@@ -224,13 +224,13 @@ func (c *Core) GetRecoverySessionStatus(requestID string) (*types.RecoverySessio
 		State:          recoveryStateName(s.State),
 		RequestEpoch:   s.RequestEpoch,
 		CommitClosesAt: recoveryDeadline(s.RequestEpoch, constants.RecoveryState_SyncOpen),
-		SyncClosesAt:   recoveryDeadline(s.RequestEpoch, constants.RecoveryState_SyncClosed),
 		Messages:       []types.RecoveryMessageEntry{},
 	}
 	chain, err := c.recoveryChain(s.EphemeralNFTID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the ephemeral NFT chain: %w", err)
 	}
+	status.SyncClosesAt = syncClosesAt(s, chain)
 	for _, tx := range chain {
 		msg, err := parseRecoveryMessage(tx.Data, tx.Info.Initiator, s.UserDID)
 		if err != nil {

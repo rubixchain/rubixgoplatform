@@ -133,12 +133,11 @@ func (c *Core) publishQuorumCommitments(s *types.RecoverySession) {
 // dc. Every participant learns of the request at the same moment. Executions
 // started at once build on the same chain tip, and the quorum can accept all
 // of them, which forks the ephemeral NFT. So each publisher first waits a
-// random time within the publish spread. An execution rejected with a chain
-// mismatch is retried after a random pause, by which time this node has
-// synced the winning one, until the commit window closes.
-func (c *Core) publishRecoveryMessage(s *types.RecoverySession, dc types.DIDCrypto, msg *types.RecoveryMessage) (string, error) {
-	closes := time.Unix(s.RequestEpoch+constants.RecoveryWindow_CommitSeconds, 0)
-	if left := time.Until(time.Unix(s.RequestEpoch+constants.RecoveryWindow_PublishSpreadSeconds, 0)); left > 0 {
+// random time until spreadUntil. An execution rejected with a chain mismatch
+// is retried after a random pause, by which time this node has synced the
+// winning one, until closes.
+func (c *Core) publishRecoveryMessage(s *types.RecoverySession, dc types.DIDCrypto, msg *types.RecoveryMessage, spreadUntil, closes time.Time) (string, error) {
+	if left := time.Until(spreadUntil); left > 0 {
 		wait := time.Duration(rand.Int63n(int64(left)))
 		c.log.Info("Recovery message scheduled", "request_txn_id", s.RequestID, "sender_did", msg.SenderDID,
 			"type", msg.Type, "in", wait.Round(time.Second))
@@ -151,12 +150,22 @@ func (c *Core) publishRecoveryMessage(s *types.RecoverySession, dc types.DIDCryp
 		}
 		pause := time.Second + time.Duration(rand.Int63n(int64(4*time.Second)))
 		if time.Now().Add(pause).After(closes) {
-			return "", fmt.Errorf("commit window closes before a retry: %w", err)
+			return "", fmt.Errorf("the window closes before a retry: %w", err)
 		}
 		c.log.Info("Recovery message lost a race on the ephemeral NFT, retrying", "request_txn_id", s.RequestID,
 			"sender_did", msg.SenderDID, "type", msg.Type, "retry_in", pause.Round(time.Millisecond))
 		time.Sleep(pause)
 	}
+}
+
+// commitSpreadEnd and commitWindowEnd bound the publishing of commitments
+// made when the commit window opens.
+func commitSpreadEnd(s *types.RecoverySession) time.Time {
+	return time.Unix(s.RequestEpoch+constants.RecoveryWindow_PublishSpreadSeconds, 0)
+}
+
+func commitWindowEnd(s *types.RecoverySession) time.Time {
+	return time.Unix(s.RequestEpoch+constants.RecoveryWindow_CommitSeconds, 0)
 }
 
 // publishQuorumCommitment builds quorumDID's commitment, executes the
@@ -179,7 +188,7 @@ func (c *Core) publishQuorumCommitment(s *types.RecoverySession, quorumDID strin
 		Body:      body,
 		SenderDID: quorumDID,
 	}
-	txID, err := c.publishRecoveryMessage(s, c.pqc[quorumDID], msg)
+	txID, err := c.publishRecoveryMessage(s, c.pqc[quorumDID], msg, commitSpreadEnd(s), commitWindowEnd(s))
 	if err != nil {
 		return err
 	}

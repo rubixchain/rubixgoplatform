@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/rubixchain/rubixgoplatform/constants"
 	"github.com/rubixchain/rubixgoplatform/core/recoverycommit"
@@ -16,21 +17,22 @@ import (
 // VerifyRecoveryCommitments is the fullnode side of the account-recovery
 // commitment. It rebuilds, from the fullnode's chains, the commitment each
 // quorum should have produced under the GenerateRecoveryCommitment rule and
-// compares it with the submitted one.
-func (c *Core) VerifyRecoveryCommitments(requestID, userDID string, submitted []types.RecoveryCommitment) (*types.RecoveryCommitmentReport, error) {
+// compares it with the submitted one. It also returns, for each missing
+// quorum, the tokens that quorum should have committed.
+func (c *Core) VerifyRecoveryCommitments(requestID, userDID string, submitted []types.RecoveryCommitment) (*types.RecoveryCommitmentReport, map[string][]types.RecoveryTokenCommitment, error) {
 	if !c.fullNode {
-		return nil, fmt.Errorf("VerifyRecoveryCommitments: only a fullnode can verify recovery commitments")
+		return nil, nil, fmt.Errorf("VerifyRecoveryCommitments: only a fullnode can verify recovery commitments")
 	}
 	if requestID == "" || userDID == "" {
-		return nil, fmt.Errorf("VerifyRecoveryCommitments: request ID and user DID are required")
+		return nil, nil, fmt.Errorf("VerifyRecoveryCommitments: request ID and user DID are required")
 	}
 	chains, err := c.w.GetFullNodeRecoveryTipChains(userDID)
 	if err != nil {
-		return nil, fmt.Errorf("VerifyRecoveryCommitments: %w", err)
+		return nil, nil, fmt.Errorf("VerifyRecoveryCommitments: %w", err)
 	}
-	report, err := verifyQuorumCommitments(requestID, userDID, chains, submitted)
+	report, missing, err := verifyQuorumCommitments(requestID, userDID, chains, submitted)
 	if err != nil {
-		return nil, fmt.Errorf("VerifyRecoveryCommitments: %w", err)
+		return nil, nil, fmt.Errorf("VerifyRecoveryCommitments: %w", err)
 	}
 	for _, chk := range report.Checks {
 		if !chk.Match {
@@ -38,13 +40,14 @@ func (c *Core) VerifyRecoveryCommitments(requestID, userDID string, submitted []
 				"requestID", requestID, "userDID", userDID, "quorumDID", chk.QuorumDID, "mismatches", chk.Mismatches)
 		}
 	}
-	return report, nil
+	return report, missing, nil
 }
 
 // verifyQuorumCommitments checks each submitted commitment against the one
 // reproduced from chains. A quorum with no expected tokens must not submit a
-// commitment (Q11). Checks are sorted by quorum DID.
-func verifyQuorumCommitments(requestID, userDID string, chains map[string][]types.RecoveryChainEntry, submitted []types.RecoveryCommitment) (*types.RecoveryCommitmentReport, error) {
+// commitment (Q11). Checks are sorted by quorum DID. It also returns the
+// expected tokens of each missing quorum.
+func verifyQuorumCommitments(requestID, userDID string, chains map[string][]types.RecoveryChainEntry, submitted []types.RecoveryCommitment) (*types.RecoveryCommitmentReport, map[string][]types.RecoveryTokenCommitment, error) {
 	expected, excluded := expectedPledgedTokens(userDID, chains)
 	report := &types.RecoveryCommitmentReport{RequestID: requestID, UserDID: userDID, Excluded: excluded}
 
@@ -65,7 +68,7 @@ func verifyQuorumCommitments(requestID, userDID string, chains map[string][]type
 			seen[sub.CommitterDID] = true
 			tree, err := recoverycommit.BuildQuorumCommitment(requestID, userDID, sub.CommitterDID, expected[sub.CommitterDID])
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			chk.Expected = tree
 			chk.Mismatches = recoverycommit.CompareCommitments(tree.Commitment, sub)
@@ -75,13 +78,15 @@ func verifyQuorumCommitments(requestID, userDID string, chains map[string][]type
 	}
 	sort.SliceStable(report.Checks, func(i, j int) bool { return report.Checks[i].QuorumDID < report.Checks[j].QuorumDID })
 
+	missing := make(map[string][]types.RecoveryTokenCommitment)
 	for q := range expected {
 		if !seen[q] {
 			report.MissingQuorums = append(report.MissingQuorums, q)
+			missing[q] = expected[q]
 		}
 	}
 	sort.Strings(report.MissingQuorums)
-	return report, nil
+	return report, missing, nil
 }
 
 // expectedPledgedTokens maps each quorum to the tokens it should commit for
@@ -269,7 +274,7 @@ func (c *Core) doPublishUnpledgedCommitment(s *types.RecoverySession, dc types.D
 		Body:      body,
 		SenderDID: fullnodeDID,
 	}
-	txID, err := c.publishRecoveryMessage(s, dc, msg)
+	txID, err := c.publishRecoveryMessage(s, dc, msg, commitSpreadEnd(s), commitWindowEnd(s))
 	if err != nil {
 		return err
 	}
@@ -285,6 +290,9 @@ func (c *Core) doPublishUnpledgedCommitment(s *types.RecoverySession, dc types.D
 // closes. It collects the commitments on the local ephemeral NFT chain,
 // checks them with VerifyRecoveryCommitments and stores the report.
 // Challenges are not published yet (M12); mismatches are only logged.
+// If a quorum published no commitment, the fullnode publishes one for it
+// during the missing-quorum extension and delivers when the extension ends;
+// otherwise it delivers at once.
 func (c *Core) auditRecoveryCommitments(requestID string) {
 	session, err := c.w.GetRecoverySession(requestID)
 	if err != nil || session == nil || session.Role != constants.RecoveryRole_Fullnode {
@@ -296,17 +304,18 @@ func (c *Core) auditRecoveryCommitments(requestID string) {
 	chain, err := c.recoveryChain(session.EphemeralNFTID)
 	if err != nil {
 		c.log.Error("Recovery audit: failed to read the ephemeral NFT chain", "request_txn_id", requestID, "err", err)
+		c.deliverFullnodeChains(requestID)
 		return
 	}
 	submitted := collectRecoveryCommitments(chain, session.UserDID)
-	report, err := c.VerifyRecoveryCommitments(requestID, session.UserDID, submitted)
+	report, missing, err := c.VerifyRecoveryCommitments(requestID, session.UserDID, submitted)
 	if err != nil {
 		c.log.Error("Recovery audit failed", "request_txn_id", requestID, "err", err)
+		c.deliverFullnodeChains(requestID)
 		return
 	}
 	if err := c.w.SaveRecoveryCommitmentReport(report); err != nil {
 		c.log.Error("Recovery audit: failed to store report", "request_txn_id", requestID, "err", err)
-		return
 	}
 	matched := 0
 	for _, chk := range report.Checks {
@@ -316,6 +325,76 @@ func (c *Core) auditRecoveryCommitments(requestID string) {
 	}
 	c.log.Info("Recovery commitments audited", "request_txn_id", requestID, "submitted", len(report.Checks),
 		"matched", matched, "missing_quorums", report.MissingQuorums)
+
+	if len(missing) == 0 {
+		c.deliverFullnodeChains(requestID)
+		return
+	}
+	go c.publishMissingQuorumCommitments(session, missing)
+	time.AfterFunc(time.Until(missingQuorumWindowEnd(session)), func() { c.deliverFullnodeChains(requestID) })
+}
+
+// missingQuorumWindowEnd is when the missing-quorum extension after the
+// commit window ends. Fullnodes compare their commitments and deliver then.
+func missingQuorumWindowEnd(s *types.RecoverySession) time.Time {
+	return time.Unix(recoveryDeadline(s.RequestEpoch, constants.RecoveryState_SyncOpen)+constants.RecoveryWindow_MissingQuorumSeconds, 0)
+}
+
+// publishMissingQuorumCommitments publishes, in one message, this fullnode's
+// commitment for each quorum that holds a live pledge for the user but
+// published no commitment. Each covers the tokens that quorum should have
+// committed, so its root is the one the quorum should have published. The
+// trees are stored for delivery.
+func (c *Core) publishMissingQuorumCommitments(s *types.RecoverySession, missing map[string][]types.RecoveryTokenCommitment) {
+	c.fullnodeDCMu.RLock()
+	dc := c.fullnodeDC
+	c.fullnodeDCMu.RUnlock()
+	if dc == nil {
+		c.log.Error("Missing-quorum commitments not published: no fullnode recovery DID is registered", "request_txn_id", s.RequestID)
+		return
+	}
+	fullnodeDID := dc.GetDID()
+	trees := make([]*types.RecoveryCommitmentTree, 0, len(missing))
+	commitments := make([]types.RecoveryCommitment, 0, len(missing))
+	for quorumDID, tokens := range missing {
+		tree, err := recoverycommit.BuildMissingQuorumCommitment(s.RequestID, s.UserDID, fullnodeDID, quorumDID, tokens)
+		if err != nil {
+			c.log.Error("Failed to build missing-quorum commitment", "request_txn_id", s.RequestID, "quorum_did", quorumDID, "err", err)
+			continue
+		}
+		trees = append(trees, tree)
+		commitments = append(commitments, tree.Commitment)
+	}
+	if len(commitments) == 0 {
+		return
+	}
+	sort.Slice(commitments, func(i, j int) bool { return commitments[i].QuorumDID < commitments[j].QuorumDID })
+	body, err := json.Marshal(commitments)
+	if err != nil {
+		c.log.Error("Failed to encode missing-quorum commitments", "request_txn_id", s.RequestID, "err", err)
+		return
+	}
+	msg := &types.RecoveryMessage{
+		Type:      constants.RecoveryMessageType_MissingQuorum,
+		Body:      body,
+		SenderDID: fullnodeDID,
+	}
+	start := time.Unix(recoveryDeadline(s.RequestEpoch, constants.RecoveryState_SyncOpen), 0)
+	spreadUntil := start.Add(constants.RecoveryWindow_MissingQuorumSpreadSeconds * time.Second)
+	txID, err := c.publishRecoveryMessage(s, dc, msg, spreadUntil, missingQuorumWindowEnd(s))
+	if err != nil {
+		c.log.Error("Failed to publish missing-quorum commitments", "request_txn_id", s.RequestID, "fullnode_did", fullnodeDID, "err", err)
+		return
+	}
+	for _, tree := range trees {
+		if err := c.w.SaveRecoveryCommitmentTree(tree); err != nil {
+			c.log.Error("Failed to store missing-quorum commitment", "request_txn_id", s.RequestID, "quorum_did", tree.Commitment.QuorumDID, "err", err)
+		}
+	}
+	for _, cm := range commitments {
+		c.log.Info("Missing-quorum commitment published", "request_txn_id", s.RequestID, "fullnode_did", fullnodeDID,
+			"quorum_did", cm.QuorumDID, "txn_id", txID, "token_count", cm.TokenCount, "root", cm.Root)
+	}
 }
 
 // collectRecoveryCommitments returns the quorum commitments in an ephemeral
@@ -330,6 +409,40 @@ func collectRecoveryCommitments(chain []types.RecoveryTx, userDID string) []type
 // ephemeral NFT chain, under the same rules as collectRecoveryCommitments.
 func collectUnpledgedCommitments(chain []types.RecoveryTx, userDID string) []types.RecoveryCommitment {
 	return collectCommitmentMessages(chain, userDID, constants.RecoveryMessageType_Unpledged)
+}
+
+// collectMissingQuorumCommitments returns the fullnodes' commitments for
+// missing quorums in an ephemeral NFT chain, in chain order. A commitment is
+// kept only if its committer is the message's sender, it names a quorum, and
+// that quorum published no commitment itself. Only the first commitment from
+// each fullnode for each quorum is kept.
+func collectMissingQuorumCommitments(chain []types.RecoveryTx, userDID string) []types.RecoveryCommitment {
+	committed := make(map[string]bool)
+	for _, cm := range collectRecoveryCommitments(chain, userDID) {
+		committed[cm.CommitterDID] = true
+	}
+	seen := make(map[[2]string]bool)
+	var commitments []types.RecoveryCommitment
+	for _, tx := range chain {
+		msg, err := parseRecoveryMessage(tx.Data, tx.Info.Initiator, userDID)
+		if err != nil || msg.Type != constants.RecoveryMessageType_MissingQuorum {
+			continue
+		}
+		var list []types.RecoveryCommitment
+		if err := json.Unmarshal(msg.Body, &list); err != nil {
+			continue
+		}
+		for _, cm := range list {
+			key := [2]string{cm.CommitterDID, cm.QuorumDID}
+			if cm.CommitterDID != msg.SenderDID || cm.CommitterType != constants.RecoveryCommitterType_Fullnode ||
+				cm.QuorumDID == "" || committed[cm.QuorumDID] || seen[key] {
+				continue
+			}
+			seen[key] = true
+			commitments = append(commitments, cm)
+		}
+	}
+	return commitments
 }
 
 func collectCommitmentMessages(chain []types.RecoveryTx, userDID, msgType string) []types.RecoveryCommitment {

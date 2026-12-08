@@ -49,15 +49,16 @@ func (c *Core) persistRecoveredChains(session *types.RecoverySession) (int, int,
 }
 
 // mergeRecoveryDeliveries returns one chain per token from the deliveries of
-// every committer. Several quorums pledge the same transaction, and every
-// fullnode commits all unpledged tokens, so a token can arrive more than
-// once; it is kept only if every copy has the same transactions in the same
-// order. The others are returned with the reason they were left out.
-func mergeRecoveryDeliveries(deliveries map[string]map[string][]types.TransactionWithRole) (map[string][]types.TransactionWithRole, map[string]string) {
+// every committer. Several quorums pledge the same transaction, and
+// fullnodes whose commitments differ each deliver their own set, so a token
+// can arrive more than once; it is kept only if every copy has the same
+// transactions in the same order. The others are returned with the reason
+// they were left out.
+func mergeRecoveryDeliveries(deliveries map[string]*types.RecoveryDelivery) (map[string][]types.TransactionWithRole, map[string]string) {
 	chains := make(map[string][]types.TransactionWithRole)
 	skipped := make(map[string]string)
 	for _, delivered := range deliveries {
-		for tokenID, chain := range delivered {
+		for tokenID, chain := range delivered.Chains {
 			if _, bad := skipped[tokenID]; bad {
 				continue
 			}
