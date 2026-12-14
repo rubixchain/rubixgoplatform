@@ -269,6 +269,10 @@ func (c *Core) receiveRecoveryChains(notice *types.RecoveryChainsNotice) error {
 		}
 		committed += len(tokens)
 	}
+	// Notices that arrive together wait here in turn rather than being
+	// refused, so every committer's delivery is still pulled.
+	c.recoveryDeliveryMu.Lock()
+	defer c.recoveryDeliveryMu.Unlock()
 	if delivery.Chains, err = c.fetchTransactionChains(committerAddr, chainsAPI, tokenIDs); err != nil {
 		return err
 	}

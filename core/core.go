@@ -115,6 +115,11 @@ type Core struct {
 	// in memory only, so it must be registered again after a restart.
 	fullnodeDCMu sync.RWMutex
 	fullnodeDC   types.DIDCrypto
+
+	// recoveryDeliveryMu lets the user's node pull and store one recovery
+	// delivery at a time: each is held in memory whole while it is decoded
+	// and stored.
+	recoveryDeliveryMu sync.Mutex
 }
 
 func newRubixContext() context.Context {
