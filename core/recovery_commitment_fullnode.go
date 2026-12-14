@@ -241,8 +241,8 @@ func (c *Core) RegisterFullnodeDID(didStr, privKeyPassword string) error {
 // commit window, so the message arrives while commitments are accepted. The
 // registered fullnode recovery DID builds the commitment over the user's
 // unpledged tokens, executes the ephemeral NFT with it and stores the tree for
-// delivery. It publishes even when the set is empty: that tells the user the
-// fullnode found no free tokens, which silence would not.
+// delivery. It publishes nothing when the set is empty, so the empty set adds
+// no execution and takes no part in the fullnodes' comparison.
 func (c *Core) publishUnpledgedCommitment(s *types.RecoverySession) {
 	c.fullnodeDCMu.RLock()
 	dc := c.fullnodeDC
@@ -264,6 +264,10 @@ func (c *Core) doPublishUnpledgedCommitment(s *types.RecoverySession, dc types.D
 	}
 	for _, x := range excluded {
 		c.log.Info("Unpledged commitment: token left out", "request_txn_id", s.RequestID, "token_id", x.TokenID, "reason", x.Reason)
+	}
+	if len(tree.Tokens) == 0 {
+		c.log.Info("Unpledged commitment not published: no unpledged tokens for the user", "request_txn_id", s.RequestID, "fullnode_did", fullnodeDID)
+		return nil
 	}
 	body, err := json.Marshal(tree.Commitment)
 	if err != nil {
