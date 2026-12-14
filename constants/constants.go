@@ -79,6 +79,12 @@ const (
 	// commit window, so that publishers do not execute the ephemeral NFT on
 	// the same tip at once.
 	RecoveryWindow_PublishSpreadSeconds = 5 * 60
+	// When a pledging quorum published no commitment, the fullnodes publish
+	// one for it during this extension after the commit window closes, and
+	// the sync window closes this much later. They publish at a random time
+	// in its first part.
+	RecoveryWindow_MissingQuorumSeconds       = 2 * 60
+	RecoveryWindow_MissingQuorumSpreadSeconds = 60
 )
 
 // Recovery message types, sent on the ephemeral NFT.
@@ -88,6 +94,9 @@ const (
 	RecoveryMessageType_Challenge  = "challenge"
 	RecoveryMessageType_Mismatch   = "mismatch"
 	RecoveryMessageType_Completion = "completion"
+
+	// A fullnode's commitments for the quorums that published none.
+	RecoveryMessageType_MissingQuorum = "missing_quorum"
 )
 
 // Recovery commitment Merkle tree. The leaf and node prefixes separate the two

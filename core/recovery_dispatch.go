@@ -282,6 +282,12 @@ func (c *Core) handleEphemeralEvent(ephemeralID, txID string) error {
 		(msg.Type == constants.RecoveryMessageType_Commitment || msg.Type == constants.RecoveryMessageType_Unpledged) {
 		return fmt.Errorf("%s from %s arrived after the commit window closed", msg.Type, msg.SenderDID)
 	}
+	// Fullnodes publish for missing quorums only after the commit window
+	// closes, during the missing-quorum extension.
+	if msg.Type == constants.RecoveryMessageType_MissingQuorum &&
+		(session.State < constants.RecoveryState_SyncOpen || time.Now().After(missingQuorumWindowEnd(session))) {
+		return fmt.Errorf("%s from %s arrived outside the missing-quorum extension", msg.Type, msg.SenderDID)
+	}
 	// A fullnode reads the commitments from the chain when the commit window
 	// closes (auditRecoveryCommitments). M9 acts on the user's messages.
 	c.log.Info("Recovery message accepted", "request_txn_id", session.RequestID, "type", msg.Type, "sender_did", msg.SenderDID)
@@ -299,7 +305,8 @@ func parseRecoveryMessage(data, initiator, userDID string) (*types.RecoveryMessa
 		return nil, fmt.Errorf("sender %s is not the transaction initiator %s", msg.SenderDID, initiator)
 	}
 	switch msg.Type {
-	case constants.RecoveryMessageType_Commitment, constants.RecoveryMessageType_Unpledged, constants.RecoveryMessageType_Challenge:
+	case constants.RecoveryMessageType_Commitment, constants.RecoveryMessageType_Unpledged,
+		constants.RecoveryMessageType_MissingQuorum, constants.RecoveryMessageType_Challenge:
 	case constants.RecoveryMessageType_Mismatch, constants.RecoveryMessageType_Completion:
 		if initiator != userDID {
 			return nil, fmt.Errorf("%s message from %s, not the user", msg.Type, initiator)

@@ -19,6 +19,28 @@ func recoveryDeadline(requestEpoch int64, state int) int64 {
 	return at
 }
 
+// syncClosesAt is when the sync window of s closes, given its ephemeral NFT
+// chain. If any fullnode published a commitment for a missing quorum, the
+// sync window closes RecoveryWindow_MissingQuorumSeconds later, like the
+// fullnodes' delivery. Every node reads the same chain, so all agree.
+func syncClosesAt(s *types.RecoverySession, chain []types.RecoveryTx) int64 {
+	at := recoveryDeadline(s.RequestEpoch, constants.RecoveryState_SyncClosed)
+	if len(collectMissingQuorumCommitments(chain, s.UserDID)) > 0 {
+		at += constants.RecoveryWindow_MissingQuorumSeconds
+	}
+	return at
+}
+
+// recoverySyncClosesAt is syncClosesAt with the chain read from this node. If
+// the chain cannot be read it returns the deadline without the extension.
+func (c *Core) recoverySyncClosesAt(s *types.RecoverySession) int64 {
+	chain, err := c.recoveryChain(s.EphemeralNFTID)
+	if err != nil {
+		c.log.Error("Failed to read the ephemeral NFT chain", "request_txn_id", s.RequestID, "err", err)
+	}
+	return syncClosesAt(s, chain)
+}
+
 // scheduleRecoveryDeadlines starts a timer for each window of s that has not
 // closed yet. A deadline already in the past fires at once, so a session
 // restored after a restart catches up.
@@ -41,12 +63,24 @@ func (c *Core) scheduleRecoveryDeadlines(s *types.RecoverySession) {
 // deadline passes. It changes nothing if the session is already at or past
 // that state, or is blocked. Closing the commit window starts the fullnode
 // audit and the quorum's chain delivery; closing the sync window starts the
-// user's verification.
+// user's verification. A sync window extended for missing quorums is closed
+// when the extension ends.
 func (c *Core) closeRecoveryWindow(requestID string, to int) {
 	// After a restart both timers can fire at once. Close the commit window
 	// first, so the audit is not skipped when the sync deadline wins.
 	if to == constants.RecoveryState_SyncClosed {
 		c.closeRecoveryWindow(requestID, constants.RecoveryState_SyncOpen)
+		s, err := c.w.GetRecoverySession(requestID)
+		if err != nil {
+			c.log.Error("Failed to close recovery window", "request_txn_id", requestID, "state", to, "err", err)
+			return
+		}
+		if s != nil {
+			if left := c.recoverySyncClosesAt(s) - time.Now().Unix(); left > 0 {
+				time.AfterFunc(time.Duration(left)*time.Second, func() { c.closeRecoveryWindow(requestID, to) })
+				return
+			}
+		}
 	}
 	advanced, err := c.w.AdvanceRecoverySession(requestID, to)
 	if err != nil {

@@ -68,9 +68,9 @@ func TestVerifyRecoveryDeliveries(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			deliveries := map[string]map[string][]types.TransactionWithRole{}
+			deliveries := map[string]*types.RecoveryDelivery{}
 			if tc.delivered != nil {
-				deliveries[tc.published.CommitterDID] = tc.delivered
+				deliveries[tc.published.CommitterDID] = &types.RecoveryDelivery{Chains: tc.delivered}
 			}
 			var quorum, unpledged []types.RecoveryCommitment
 			if tc.unpledged {
@@ -78,7 +78,7 @@ func TestVerifyRecoveryDeliveries(t *testing.T) {
 			} else {
 				quorum = []types.RecoveryCommitment{tc.published}
 			}
-			checks := verifyRecoveryDeliveries(req, user, quorum, unpledged, deliveries)
+			checks := verifyRecoveryDeliveries(req, user, quorum, unpledged, nil, deliveries)
 			if len(checks) != 1 {
 				t.Fatalf("got %d checks, want 1", len(checks))
 			}
@@ -94,8 +94,67 @@ func TestVerifyRecoveryDeliveries(t *testing.T) {
 	// A delivery from one committer is not used for another's commitment.
 	other := pub
 	other.CommitterDID = q2
-	checks := verifyRecoveryDeliveries(req, user, []types.RecoveryCommitment{other}, nil, map[string]map[string][]types.TransactionWithRole{q1: honest})
+	checks := verifyRecoveryDeliveries(req, user, []types.RecoveryCommitment{other}, nil, nil,
+		map[string]*types.RecoveryDelivery{q1: {Chains: honest}})
 	if checks[0].Match {
 		t.Fatal("q2's commitment matched q1's delivery")
+	}
+}
+
+// Two fullnodes publish the same unpledged root and the same root for a
+// missing quorum q9. The first, fn, delivers both sets in one delivery; fn2
+// delivers nothing, so its commitments are checked against fn's sets.
+func TestVerifyFullnodeDeliveries(t *testing.T) {
+	const req, user, fn, fn2, q9 = "req", "user", "fn", "fn2", "q9"
+	token := func(id string, txIDs ...string) types.RecoveryTokenCommitment {
+		tc, err := recoverycommit.BuildTokenCommitment(id, txIDs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tc
+	}
+	free := []types.RecoveryTokenCommitment{token("t1", "a")}
+	pledged := []types.RecoveryTokenCommitment{token("t2", "b")}
+	unpledged := func(did string) types.RecoveryCommitment {
+		tree, err := recoverycommit.BuildUnpledgedCommitment(req, user, did, free)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tree.Commitment
+	}
+	forQ9 := func(did string) types.RecoveryCommitment {
+		tree, err := recoverycommit.BuildMissingQuorumCommitment(req, user, did, q9, pledged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tree.Commitment
+	}
+	delivery := &types.RecoveryDelivery{
+		Chains:         map[string][]types.TransactionWithRole{"t1": rvChain("a"), "t2": rvChain("b")},
+		MissingQuorums: map[string][]string{q9: {"t2"}},
+	}
+	unpledgedList := []types.RecoveryCommitment{unpledged(fn), unpledged(fn2)}
+	missingList := []types.RecoveryCommitment{forQ9(fn), forQ9(fn2)}
+
+	checks := verifyRecoveryDeliveries(req, user, nil, unpledgedList, missingList, map[string]*types.RecoveryDelivery{fn: delivery})
+	if len(checks) != 4 {
+		t.Fatalf("got %d checks, want 4", len(checks))
+	}
+	for _, chk := range checks {
+		if !chk.Match {
+			t.Fatalf("%s (quorum %q) did not match: %v", chk.CommitterDID, chk.Published.QuorumDID, chk.Mismatches)
+		}
+		if want := map[string]string{fn: "", fn2: fn}[chk.CommitterDID]; chk.DeliveredBy != want {
+			t.Fatalf("%s: delivered_by = %q, want %q", chk.CommitterDID, chk.DeliveredBy, want)
+		}
+	}
+
+	// fn2 published a different root for q9, so fn's delivery does not cover it.
+	missingList[1].Root = unpledgedList[0].Root
+	checks = verifyRecoveryDeliveries(req, user, nil, nil, missingList, map[string]*types.RecoveryDelivery{fn: delivery})
+	for _, chk := range checks {
+		if chk.CommitterDID == fn2 && chk.Match {
+			t.Fatal("fn2's differing commitment matched without its own delivery")
+		}
 	}
 }

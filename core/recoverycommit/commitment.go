@@ -55,6 +55,21 @@ func BuildUnpledgedCommitment(requestID, userDID, fullnodeDID string, tokens []t
 	return tree, nil
 }
 
+// BuildMissingQuorumCommitment builds a fullnode's commitment for quorumDID,
+// a quorum that published none, over the tokens it should have committed.
+// The root is the one that quorum should have published.
+func BuildMissingQuorumCommitment(requestID, userDID, fullnodeDID, quorumDID string, tokens []types.RecoveryTokenCommitment) (*types.RecoveryCommitmentTree, error) {
+	if quorumDID == "" {
+		return nil, fmt.Errorf("BuildMissingQuorumCommitment: quorum DID is required")
+	}
+	tree, err := BuildUnpledgedCommitment(requestID, userDID, fullnodeDID, tokens)
+	if err != nil {
+		return nil, fmt.Errorf("BuildMissingQuorumCommitment: %w", err)
+	}
+	tree.Commitment.QuorumDID = quorumDID
+	return tree, nil
+}
+
 func buildCommitment(requestID, userDID, committerDID, committerType string, tokens []types.RecoveryTokenCommitment) (*types.RecoveryCommitmentTree, error) {
 	sorted := append([]types.RecoveryTokenCommitment(nil), tokens...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].TokenID < sorted[j].TokenID })
@@ -169,6 +184,7 @@ func CompareCommitments(expected, submitted types.RecoveryCommitment) []string {
 	check("user_did", expected.UserDID, submitted.UserDID)
 	check("committer_did", expected.CommitterDID, submitted.CommitterDID)
 	check("committer_type", expected.CommitterType, submitted.CommitterType)
+	check("quorum_did", expected.QuorumDID, submitted.QuorumDID)
 	if expected.TokenCount != submitted.TokenCount {
 		diffs = append(diffs, fmt.Sprintf("token_count: expected %d, got %d", expected.TokenCount, submitted.TokenCount))
 	}
