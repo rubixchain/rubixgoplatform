@@ -179,7 +179,7 @@ func (c *Core) publishQuorumCommitment(s *types.RecoverySession, quorumDID strin
 	if tree == nil {
 		return nil
 	}
-	body, err := json.Marshal(tree.Commitment)
+	body, err := json.Marshal(publishedCommitment(tree.Commitment))
 	if err != nil {
 		return fmt.Errorf("failed to encode commitment: %w", err)
 	}

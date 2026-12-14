@@ -269,7 +269,7 @@ func (c *Core) doPublishUnpledgedCommitment(s *types.RecoverySession, dc types.D
 		c.log.Info("Unpledged commitment not published: no unpledged tokens for the user", "request_txn_id", s.RequestID, "fullnode_did", fullnodeDID)
 		return nil
 	}
-	body, err := json.Marshal(tree.Commitment)
+	body, err := json.Marshal(publishedCommitment(tree.Commitment))
 	if err != nil {
 		return fmt.Errorf("failed to encode commitment: %w", err)
 	}
@@ -367,7 +367,7 @@ func (c *Core) publishMissingQuorumCommitments(s *types.RecoverySession, missing
 			continue
 		}
 		trees = append(trees, tree)
-		commitments = append(commitments, tree.Commitment)
+		commitments = append(commitments, publishedCommitment(tree.Commitment))
 	}
 	if len(commitments) == 0 {
 		return
@@ -401,10 +401,16 @@ func (c *Core) publishMissingQuorumCommitments(s *types.RecoverySession, missing
 	}
 }
 
+// publishedCommitment is cm as published on the ephemeral NFT, without the
+// committer DID: readers take the committer from the message's sender_did.
+func publishedCommitment(cm types.RecoveryCommitment) types.RecoveryCommitment {
+	cm.CommitterDID = ""
+	return cm
+}
+
 // collectRecoveryCommitments returns the quorum commitments in an ephemeral
-// NFT chain. Messages that fail the sender rules are skipped, and so is a
-// commitment whose committer_did is not its sender, so no DID can commit in
-// another quorum's name.
+// NFT chain. Messages that fail the sender rules are skipped. The committer is
+// the message's sender, so no DID can commit in another quorum's name.
 func collectRecoveryCommitments(chain []types.RecoveryTx, userDID string) []types.RecoveryCommitment {
 	return collectCommitmentMessages(chain, userDID, constants.RecoveryMessageType_Commitment)
 }
@@ -416,8 +422,8 @@ func collectUnpledgedCommitments(chain []types.RecoveryTx, userDID string) []typ
 }
 
 // collectMissingQuorumCommitments returns the fullnodes' commitments for
-// missing quorums in an ephemeral NFT chain, in chain order. A commitment is
-// kept only if its committer is the message's sender, it names a quorum, and
+// missing quorums in an ephemeral NFT chain, in chain order. The committer is
+// the message's sender. A commitment is kept only if it names a quorum and
 // that quorum published no commitment itself. Only the first commitment from
 // each fullnode for each quorum is kept.
 func collectMissingQuorumCommitments(chain []types.RecoveryTx, userDID string) []types.RecoveryCommitment {
@@ -437,8 +443,9 @@ func collectMissingQuorumCommitments(chain []types.RecoveryTx, userDID string) [
 			continue
 		}
 		for _, cm := range list {
+			cm.CommitterDID = msg.SenderDID
 			key := [2]string{cm.CommitterDID, cm.QuorumDID}
-			if cm.CommitterDID != msg.SenderDID || cm.CommitterType != constants.RecoveryCommitterType_Fullnode ||
+			if cm.CommitterType != constants.RecoveryCommitterType_Fullnode ||
 				cm.QuorumDID == "" || committed[cm.QuorumDID] || seen[key] {
 				continue
 			}
@@ -457,9 +464,10 @@ func collectCommitmentMessages(chain []types.RecoveryTx, userDID, msgType string
 			continue
 		}
 		var cm types.RecoveryCommitment
-		if err := json.Unmarshal(msg.Body, &cm); err != nil || cm.CommitterDID != msg.SenderDID {
+		if err := json.Unmarshal(msg.Body, &cm); err != nil {
 			continue
 		}
+		cm.CommitterDID = msg.SenderDID
 		commitments = append(commitments, cm)
 	}
 	return commitments

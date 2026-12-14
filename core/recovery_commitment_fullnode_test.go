@@ -188,32 +188,32 @@ func TestCollectRecoveryCommitments(t *testing.T) {
 	tx := func(initiator, data string) types.RecoveryTx {
 		return types.RecoveryTx{Info: models.TransactionInfo{Initiator: initiator}, Data: data}
 	}
-	commitment := func(sender, committerDID string) string {
-		return `{"type":"commitment","body":{"request_id":"r","committer_did":"` + committerDID + `","committer_type":"quorum"},"sender_did":"` + sender + `"}`
+	commitment := func(sender string) string {
+		return `{"type":"commitment","body":{"request_id":"r","committer_type":"quorum"},"sender_did":"` + sender + `"}`
 	}
 	chain := []types.RecoveryTx{
-		tx("user", ""),                   // deploy
-		tx("q1", commitment("q1", "q1")), // kept
-		tx("q2", commitment("q2", "q1")), // commits in q1's name
-		tx("q3", commitment("q1", "q1")), // sender is not the initiator
+		tx("user", ""),             // deploy
+		tx("q1", commitment("q1")), // kept
+		tx("q2", `{"type":"commitment","body":{"request_id":"r","committer_did":"q1","committer_type":"quorum"},"sender_did":"q2"}`), // older build naming q1: kept as q2's
+		tx("q3", commitment("q1")), // sender is not the initiator
 		tx("x", `{"type":"challenge","body":{},"sender_did":"x"}`),
-		tx("q4", commitment("q4", "q4")), // kept
+		tx("q4", commitment("q4")), // kept
 	}
 	got := collectRecoveryCommitments(chain, "user")
-	if len(got) != 2 || got[0].CommitterDID != "q1" || got[1].CommitterDID != "q4" {
-		t.Fatalf("got %+v, want commitments from q1 and q4", got)
+	if len(got) != 3 || got[0].CommitterDID != "q1" || got[1].CommitterDID != "q2" || got[2].CommitterDID != "q4" {
+		t.Fatalf("got %+v, want commitments from q1, q2 and q4", got)
 	}
 
-	missing := func(sender, committerDID, quorumDID string) string {
-		return `{"type":"missing_quorum","body":[{"request_id":"r","committer_did":"` + committerDID +
-			`","committer_type":"fullnode","quorum_did":"` + quorumDID + `"}],"sender_did":"` + sender + `"}`
+	missing := func(sender, quorumDID string) string {
+		return `{"type":"missing_quorum","body":[{"request_id":"r","committer_type":"fullnode","quorum_did":"` +
+			quorumDID + `"}],"sender_did":"` + sender + `"}`
 	}
 	chain = append(chain,
-		tx("fn1", missing("fn1", "fn1", "q9")), // kept
-		tx("fn2", missing("fn2", "fn2", "q1")), // q1 published its own commitment
-		tx("fn2", missing("fn2", "fn1", "q9")), // commits in fn1's name
-		tx("fn1", missing("fn1", "fn1", "q9")), // fn1's second commitment for q9
-		tx("fn2", missing("fn2", "fn2", "q9")), // kept
+		tx("fn1", missing("fn1", "q9")), // kept
+		tx("fn2", missing("fn2", "q1")), // q1 published its own commitment
+		tx("fn2", `{"type":"missing_quorum","body":[{"request_id":"r","committer_did":"fn1","committer_type":"fullnode","quorum_did":"q9"}],"sender_did":"fn2"}`), // older build naming fn1: kept as fn2's
+		tx("fn1", missing("fn1", "q9")), // fn1's second commitment for q9
+		tx("fn2", missing("fn2", "q9")), // fn2's second commitment for q9
 	)
 	got = collectMissingQuorumCommitments(chain, "user")
 	if len(got) != 2 || got[0].CommitterDID != "fn1" || got[1].CommitterDID != "fn2" || got[1].QuorumDID != "q9" {

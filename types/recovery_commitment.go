@@ -17,11 +17,12 @@ type RecoveryChainEntry struct {
 // for one recovery request. CommitterType (constants.RecoveryCommitterType_*)
 // tells the receiver which token set it covers. QuorumDID is set only on a
 // fullnode's commitment for a quorum that published none: it covers the
-// tokens that quorum should have committed.
+// tokens that quorum should have committed. CommitterDID is not published on
+// the ephemeral NFT: readers take it from the message's sender_did.
 type RecoveryCommitment struct {
 	RequestID     string `json:"request_id"`
 	UserDID       string `json:"user_did"`
-	CommitterDID  string `json:"committer_did"`
+	CommitterDID  string `json:"committer_did,omitempty"`
 	CommitterType string `json:"committer_type"`
 	QuorumDID     string `json:"quorum_did,omitempty"`
 	TokenCount    int    `json:"token_count"`
